@@ -17,12 +17,37 @@ impl Database {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         paths.secure_file(&paths.database())?;
         let db = Self { conn };
+        if let Ok(file) = std::fs::File::open(paths.legacy_lock()) {
+            anyhow::ensure!(
+                file.try_lock_shared().is_ok(),
+                "stop the legacy jb daemon before upgrading"
+            );
+        }
         db.init_schema()?;
+        db.recover_orphans(paths)?;
         Ok(db)
     }
 
+    pub fn admission(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    }
+
     fn init_schema(&self) -> Result<()> {
-        self.conn.execute_batch(
+        let version = || {
+            self.conn
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        };
+        if version()? != 0 {
+            return Ok(());
+        }
+        let tx = self.admission()?;
+        if version()? != 0 {
+            return Ok(());
+        }
+        tx.execute_batch(
             r"
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
@@ -40,11 +65,15 @@ impl Database {
                 idempotency_key TEXT UNIQUE
             );
 
+            ALTER TABLE jobs ADD COLUMN retry_of TEXT;
+            ALTER TABLE jobs ADD COLUMN signal INTEGER;
+            PRAGMA user_version = 1;
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
             CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project);
             CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
             ",
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -53,8 +82,8 @@ impl Database {
             r"
             INSERT INTO jobs (
                 id, name, command, status, project, cwd, pid, exit_code,
-                created_at, started_at, finished_at, timeout_secs, idempotency_key
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                created_at, started_at, finished_at, timeout_secs, idempotency_key, retry_of
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ",
             params![
                 job.id,
@@ -70,6 +99,7 @@ impl Database {
                 job.finished_at.map(|t| t.to_rfc3339()),
                 job.timeout_secs,
                 job.idempotency_key,
+                job.retry_of,
             ],
         )?;
         Ok(())
@@ -169,17 +199,27 @@ impl Database {
     /// Publish a terminal state exactly once. Both pending setup failures and
     /// running children use this transition; terminal rows are immutable.
     pub fn finish(&self, id: &str, status: Status, exit_code: Option<i32>) -> Result<bool> {
+        self.finish_with_signal(id, status, exit_code, None)
+    }
+
+    pub fn finish_with_signal(
+        &self,
+        id: &str,
+        status: Status,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Result<bool> {
         if !status.is_terminal() {
             bail!("cannot finish a job with non-terminal status {status}");
         }
 
         let updated = self.conn.execute(
-            "UPDATE jobs SET status = ?1, finished_at = ?2, exit_code = ?3 WHERE id = ?4 AND status IN ('pending', 'running')",
+            "UPDATE jobs SET status = ?1, finished_at = ?2, exit_code = ?3, signal = ?5 WHERE id = ?4 AND status IN ('pending', 'running')",
             params![
                 status.as_str(),
                 chrono::Utc::now().to_rfc3339(),
                 exit_code,
-                id
+                id,signal
             ],
         )?;
         Ok(updated > 0)
@@ -259,6 +299,8 @@ impl Database {
             cwd: PathBuf::from(row.get::<_, String>("cwd")?),
             pid: row.get("pid")?,
             exit_code: row.get("exit_code")?,
+            signal: row.get("signal")?,
+            retry_of: row.get("retry_of")?,
             created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("created_at")?)
                 .map(|time| time.with_timezone(&chrono::Utc))
                 .map_err(|error| {
@@ -348,14 +390,46 @@ impl Database {
         bail!("Too many jobs - run `jb clean` to remove old jobs")
     }
 
-    /// Mark active rows as interrupted during daemon startup. This runs only
-    /// while the daemon singleton lock is held, before it admits any jobs.
-    pub fn recover_orphans(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE jobs SET status = 'interrupted', finished_at = ?1, exit_code = NULL WHERE status IN ('pending', 'running')",
-            params![chrono::Utc::now().to_rfc3339()],
-        )?;
+    fn recover_orphans(&self, paths: &Paths) -> Result<()> {
+        let ids = self
+            .conn
+            .prepare("SELECT id FROM jobs WHERE status IN ('pending','running')")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            self.owner_active(paths, &id)?;
+        }
         Ok(())
+    }
+
+    pub fn observe(&self, paths: &Paths, id: &str) -> Result<Job> {
+        let read = || {
+            self.get(id)?
+                .ok_or_else(|| anyhow::anyhow!("job {id} disappeared"))
+        };
+        let job = read()?;
+        if job.status.is_terminal() || self.owner_active(paths, id)? {
+            return Ok(job);
+        }
+        read()
+    }
+
+    fn owner_active(&self, paths: &Paths, id: &str) -> Result<bool> {
+        use std::fs::{File, TryLockError};
+        let path = paths.control(id);
+        let _lease = match File::open(&path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => return Ok(true),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if self.finish(id, Status::Interrupted, None)? {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(false)
     }
 }
 
@@ -545,13 +619,28 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_legacy_history_in_place() {
+        let (db, tmp) = test_db();
+        db.insert(&create_test_job("hist", Status::Completed))
+            .unwrap();
+        db.conn.execute_batch("ALTER TABLE jobs DROP COLUMN signal; ALTER TABLE jobs DROP COLUMN retry_of; PRAGMA user_version=0;").unwrap();
+        drop(db);
+        let db = Database::open(&Paths::with_root(tmp.path().to_owned())).unwrap();
+        let job = db.get("hist").unwrap().unwrap();
+        assert_eq!(job.status, Status::Completed);
+        assert_eq!(job.signal, None);
+        assert_eq!(job.retry_of, None);
+    }
+
+    #[test]
     fn test_recover_orphans_marks_active_rows_interrupted() {
         let (db, _tmp) = test_db();
         db.insert(&create_test_job("run1", Status::Running))
             .unwrap();
         db.insert(&create_test_job("pend", Status::Pending))
             .unwrap();
-        db.recover_orphans().unwrap();
+        db.recover_orphans(&Paths::with_root(_tmp.path().to_owned()))
+            .unwrap();
 
         for id in ["run1", "pend"] {
             let job = db.get(id).unwrap().unwrap();

@@ -36,17 +36,11 @@ impl Paths {
     }
 
     #[must_use]
-    pub fn socket(&self) -> PathBuf {
-        self.root.join("daemon.sock")
+    pub fn control(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.control"))
     }
 
-    #[must_use]
-    pub fn pid_file(&self) -> PathBuf {
-        self.root.join("daemon.pid")
-    }
-
-    #[must_use]
-    pub fn lock_file(&self) -> PathBuf {
+    pub fn legacy_lock(&self) -> PathBuf {
         self.root.join("daemon.lock")
     }
 

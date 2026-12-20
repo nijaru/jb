@@ -43,7 +43,7 @@ fn delete_jobs(
 
     // Clean up orphaned log files. Query the DB per-file rather than taking a
     // snapshot upfront, so a job spawned between the delete and the scan can't
-    // have its log removed before the daemon opens it.
+    // have its log removed before the supervisor opens it.
     let log_dir = paths.logs_dir();
     if log_dir.exists() {
         for entry in std::fs::read_dir(&log_dir)? {

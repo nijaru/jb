@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 
 struct Sandbox {
@@ -47,28 +45,6 @@ impl Sandbox {
     }
 }
 
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let pid_path = self.jb_dir().join("daemon.pid");
-        let Some(pid) = read_pid(&pid_path) else {
-            return;
-        };
-
-        let _ = kill(Pid::from_raw(pid), Some(Signal::SIGTERM));
-        for _ in 0..50 {
-            if !pid_alive(pid) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = kill(Pid::from_raw(pid), Some(Signal::SIGKILL));
-    }
-}
-
-fn read_pid(path: &Path) -> Option<i32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
 fn pid_alive(pid: i32) -> bool {
     match kill(Pid::from_raw(pid), None) {
         Ok(()) | Err(Errno::EPERM) => true,
@@ -103,39 +79,8 @@ async fn running_job(sandbox: &Sandbox, id: &str) -> Value {
     panic!("job {id} did not start");
 }
 
-async fn stop_via_ipc(sandbox: &Sandbox, id: &str) -> Value {
-    let mut stream = UnixStream::connect(sandbox.jb_dir().join("daemon.sock"))
-        .await
-        .expect("connect daemon socket");
-    let request = serde_json::json!({
-        "Stop": {
-            "id": id,
-            "force": false,
-        }
-    });
-    let data = serde_json::to_vec(&request).expect("serialize stop request");
-    #[allow(clippy::cast_possible_truncation)]
-    let len = (data.len() as u32).to_be_bytes();
-    stream.write_all(&len).await.expect("write request length");
-    stream.write_all(&data).await.expect("write request");
-    stream.flush().await.expect("flush request");
-
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .expect("read response length");
-    let len = u32::from_be_bytes(len_buf) as usize;
-    let mut response = vec![0u8; len];
-    stream
-        .read_exact(&mut response)
-        .await
-        .expect("read response");
-    serde_json::from_slice(&response).expect("response JSON")
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_startup_has_one_usable_daemon() {
+async fn concurrent_submissions_are_independent() {
     let sandbox = Sandbox::new();
     let (a, b, c, d, e, f, g, h) = tokio::join!(
         sandbox.run(&["run", "true"]),
@@ -153,8 +98,15 @@ async fn concurrent_startup_has_one_usable_daemon() {
         outputs.iter().all(|output| output.status.success()),
         "concurrent jb run failed: {outputs:?}"
     );
-    assert!(sandbox.jb_dir().join("daemon.pid").exists());
-    assert!(sandbox.jb_dir().join("daemon.sock").exists());
+    for output in outputs {
+        assert!(
+            sandbox
+                .run(&["wait", &job_id(&output)])
+                .await
+                .status
+                .success()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -227,11 +179,9 @@ async fn stop_retries_terminal_publish_after_transient_database_lock() {
     });
     locked_rx.await.expect("wait for database lock");
 
-    let response = tokio::time::timeout(Duration::from_secs(15), stop_via_ipc(&sandbox, &id))
-        .await
-        .expect("stop IPC timed out");
-    assert_eq!(response, "Ok", "stop failed: {response}");
+    std::fs::write(sandbox.jb_dir().join(format!("{id}.control")), [1]).unwrap();
     lock_task.await.expect("database lock task");
+    sandbox.run(&["wait", &id]).await;
 
     let final_status = sandbox.run(&["status", &id, "--json"]).await;
     let final_job: Value = serde_json::from_slice(&final_status.stdout).expect("final status JSON");
@@ -290,42 +240,58 @@ async fn timeout_kills_descendants_when_leader_exits_on_term() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_shutdown_kills_descendants_before_exit() {
-    let sandbox = Sandbox::new();
-    let output = sandbox
-        .run(&["run", "trap 'exit 0' TERM; (trap '' TERM; sleep 60) & wait"])
-        .await;
-    let id = job_id(&output);
-
-    let job = running_job(&sandbox, &id).await;
-    let job_pid = job["pid"].as_u64().expect("job PID") as i32;
-    let daemon_pid = read_pid(&sandbox.jb_dir().join("daemon.pid")).expect("daemon PID");
-
-    kill(Pid::from_raw(daemon_pid), Some(Signal::SIGTERM)).expect("signal daemon");
-    for _ in 0..150 {
-        if !pid_alive(daemon_pid) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!pid_alive(daemon_pid), "daemon survived shutdown");
-
-    for _ in 0..150 {
-        if !process_group_alive(job_pid) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("process group {job_pid} survived daemon shutdown");
+async fn lost_owner_is_not_retried() {
+    check_owner_death(Signal::SIGKILL).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_state_files_have_private_permissions() {
+#[tokio::test]
+async fn graceful_owner_shutdown_stops_child() {
+    check_owner_death(Signal::SIGTERM).await;
+}
+
+async fn check_owner_death(signal: Signal) {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["run", "echo $PPID; exec sleep 5"]).await;
+    let id = job_id(&output);
+    let job = running_job(&sandbox, &id).await;
+    let path = sandbox.jb_dir().join(format!("logs/{id}.log"));
+    let owner = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .trim()
+                .parse::<i32>()
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    kill(Pid::from_raw(owner), Some(signal)).unwrap();
+    let result = sandbox.run(&["wait", &id, "--json"]).await;
+    let state: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let alive = process_group_alive(job["pid"].as_i64().unwrap() as i32);
+    let _ = killpg(
+        Pid::from_raw(job["pid"].as_i64().unwrap() as i32),
+        Some(Signal::SIGKILL),
+    );
+    if signal == Signal::SIGTERM {
+        assert!(!alive, "graceful shutdown left the command running");
+    }
+    assert_eq!(state["status"], "interrupted");
+    assert!(!sandbox.run(&["retry", &id]).await.status.success());
+}
+
+#[tokio::test]
+async fn state_files_have_private_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let sandbox = Sandbox::new();
     let output = sandbox.run(&["run", "true"]).await;
-    let _ = job_id(&output);
+    let id = job_id(&output);
+    sandbox.run(&["wait", &id]).await;
 
     let root_mode = std::fs::metadata(sandbox.jb_dir())
         .expect("jb directory")
@@ -337,8 +303,8 @@ async fn daemon_state_files_have_private_permissions() {
         .permissions()
         .mode()
         & 0o777;
-    let socket_mode = std::fs::metadata(sandbox.jb_dir().join("daemon.sock"))
-        .expect("daemon socket")
+    let log_mode = std::fs::metadata(sandbox.jb_dir().join(format!("logs/{id}.log")))
+        .expect("log file")
         .permissions()
         .mode()
         & 0o777;
@@ -350,6 +316,92 @@ async fn daemon_state_files_have_private_permissions() {
 
     assert_eq!(root_mode, 0o700);
     assert_eq!(logs_mode, 0o700);
-    assert_eq!(socket_mode, 0o600);
+    assert_eq!(log_mode, 0o600);
     assert_eq!(db_mode, 0o600);
+}
+
+#[tokio::test]
+async fn concurrent_key_is_atomic_and_conflicting_reuse_fails() {
+    let sandbox = Sandbox::new();
+    let args = ["run", "echo once", "--key", "k"];
+    let (a, b) = tokio::join!(sandbox.run(&args), sandbox.run(&args));
+    let id = job_id(&a);
+    assert_eq!(id, job_id(&b));
+    assert!(sandbox.run(&["wait", &id]).await.status.success());
+    assert!(
+        !sandbox
+            .run(&["run", "false", "--key", "k"])
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(sandbox.run(&["logs", &id]).await.stdout, b"once\n");
+}
+
+#[tokio::test]
+async fn retry_uses_current_environment_and_preserves_history() {
+    let sandbox = Sandbox::new();
+    let mut original = String::new();
+    for value in ["one", "two"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jb"));
+        if original.is_empty() {
+            cmd.args(["run", "echo $JB_TEST_VALUE; exit 23"]);
+        } else {
+            cmd.args(["retry", &original]);
+        }
+        let output = cmd
+            .env("HOME", sandbox.home_path())
+            .env("JB_TEST_VALUE", value)
+            .output()
+            .await
+            .unwrap();
+        let id = job_id(&output);
+        let result = sandbox.run(&["wait", &id, "--json"]).await;
+        assert_eq!(result.status.code(), Some(23));
+        let record: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            sandbox.run(&["logs", &id]).await.stdout,
+            format!("{value}\n").as_bytes()
+        );
+        if original.is_empty() {
+            original = id;
+        } else {
+            assert_ne!(id, original);
+            assert_eq!(record["retry_of"], original);
+        }
+    }
+    assert_eq!(
+        sandbox.run(&["wait", &original]).await.status.code(),
+        Some(23)
+    );
+}
+
+#[tokio::test]
+async fn wait_timeout_does_not_cancel_and_signal_is_preserved() {
+    let sandbox = Sandbox::new();
+    let id = job_id(&sandbox.run(&["run", "sleep 2; kill -TERM $$"]).await);
+    let early = sandbox
+        .run(&["wait", &id, "--timeout", "1s", "--json"])
+        .await;
+    assert_eq!(early.status.code(), Some(124));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&early.stdout).unwrap()["wait_timeout"],
+        true
+    );
+    let end = sandbox.run(&["wait", &id, "--json"]).await;
+    assert_eq!(end.status.code(), Some(143));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&end.stdout).unwrap()["signal"],
+        15
+    );
+}
+
+#[tokio::test]
+async fn follow_drains_unterminated_output_and_returns_failure() {
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .run(&["run", "printf 'first\\nlast'; exit 9", "--follow"])
+        .await;
+    assert_eq!(output.stdout, b"first\nlast");
+    assert_eq!(output.status.code(), Some(9));
 }

@@ -12,7 +12,7 @@ fn should_colorize() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-pub async fn execute(id: &str, tail: Option<usize>, follow: bool, pager: bool) -> Result<i32> {
+pub fn execute(id: &str, tail: Option<usize>, follow: bool, pager: bool) -> Result<i32> {
     let paths = Paths::new()?;
     let db = Database::open(&paths)?;
 
@@ -20,7 +20,7 @@ pub async fn execute(id: &str, tail: Option<usize>, follow: bool, pager: bool) -
     let log_path = paths.log_file(&job.id);
 
     if follow {
-        return follow_logs(&db, &paths, &job.id, &log_path).await;
+        return follow_logs(&db, &paths, &job.id, &log_path);
     }
 
     // Non-follow mode: read existing content
@@ -197,102 +197,37 @@ fn tail_last_n_lines_to_writer(
     Ok(())
 }
 
-async fn follow_logs(db: &Database, _paths: &Paths, job_id: &str, log_path: &Path) -> Result<i32> {
+fn follow_logs(db: &Database, paths: &Paths, job_id: &str, log_path: &Path) -> Result<i32> {
     let colorize = should_colorize();
-
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    // Wait for log file to exist (job might be pending)
-    while !log_path.exists() {
-        // Check if job still exists and is not terminal
-        if let Some(job) = db.get(job_id)? {
-            if job.status.is_terminal() {
-                // Job finished before creating output.
-                eprintln!("Job finished with no output");
-                return Ok(job.status.cli_exit_code(job.exit_code));
-            }
-        } else {
-            anyhow::bail!("Job not found");
-        }
-
-        tokio::select! {
-            _ = &mut ctrl_c => return Ok(130),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    }
-
-    let mut file = std::fs::File::open(log_path)?;
-    let mut position = 0u64;
-    let mut buf = vec![0u8; 8192];
-    let mut line_buf = String::new();
-
+    let mut output = std::io::stdout().lock();
+    let mut reader = None;
+    let mut line = Vec::new();
     loop {
-        // Read new content from current position
-        file.seek(SeekFrom::Start(position))?;
-        let bytes_read = file.read(&mut buf)?;
-        if bytes_read > 0 {
-            let chunk = String::from_utf8_lossy(&buf[..bytes_read]);
+        // Observe completion before draining so the last read includes all output.
+        let job = db.observe(paths, job_id)?;
+        if reader.is_none() && log_path.try_exists()? {
+            reader = Some(BufReader::new(std::fs::File::open(log_path)?));
+        }
+        if let Some(input) = &mut reader {
             if colorize {
-                // Buffer partial lines for colorization
-                for c in chunk.chars() {
-                    if c == '\n' {
-                        println!("{}", colorize_line(&line_buf));
-                        line_buf.clear();
-                    } else {
-                        line_buf.push(c);
+                while input.read_until(b'\n', &mut line)? != 0 {
+                    if let Some(text) = line.strip_suffix(b"\n") {
+                        writeln!(output, "{}", colorize_line(&String::from_utf8_lossy(text)))?;
+                        line.clear();
                     }
                 }
             } else {
-                std::io::stdout().write_all(&buf[..bytes_read])?;
+                std::io::copy(input, &mut output)?;
             }
-            std::io::stdout().flush()?;
-            position += bytes_read as u64;
+            output.flush()?;
         }
-
-        // Check job status
-        if let Some(job) = db.get(job_id)? {
-            if job.status.is_terminal() {
-                // Final read to catch any remaining output
-                loop {
-                    file.seek(SeekFrom::Start(position))?;
-                    let bytes_read = file.read(&mut buf)?;
-                    if bytes_read == 0 {
-                        break;
-                    }
-                    let chunk = String::from_utf8_lossy(&buf[..bytes_read]);
-                    if colorize {
-                        for c in chunk.chars() {
-                            if c == '\n' {
-                                println!("{}", colorize_line(&line_buf));
-                                line_buf.clear();
-                            } else {
-                                line_buf.push(c);
-                            }
-                        }
-                    } else {
-                        std::io::stdout().write_all(&buf[..bytes_read])?;
-                    }
-                    position += bytes_read as u64;
-                }
-                // Print any remaining partial line
-                if colorize && !line_buf.is_empty() {
-                    println!("{}", colorize_line(&line_buf));
-                }
-                std::io::stdout().flush()?;
-
-                // Return the terminal outcome to main, which owns process exit.
-                return Ok(job.status.cli_exit_code(job.exit_code));
+        if job.status.is_terminal() {
+            if !line.is_empty() {
+                writeln!(output, "{}", colorize_line(&String::from_utf8_lossy(&line)))?;
             }
-        } else {
-            anyhow::bail!("Job disappeared from database");
+            return Ok(job.status.cli_exit_code(job.exit_code));
         }
-
-        // Small sleep before next poll
-        tokio::select! {
-            _ = &mut ctrl_c => return Ok(130),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

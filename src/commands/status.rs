@@ -7,7 +7,7 @@ pub fn execute(id: Option<String>, json: bool) -> Result<()> {
 
     match id {
         Some(id) => show_job_status(&db, &paths, &id, json),
-        None => show_system_status(&db, &paths, json),
+        None => show_system_status(&db, json),
     }
 }
 
@@ -37,6 +37,12 @@ fn show_job_status(db: &Database, paths: &Paths, id: &str, json: bool) -> Result
     if let Some(pid) = job.pid {
         println!("PID:      {pid}");
     }
+    if let Some(parent) = job.retry_of {
+        println!("Retry of: {parent}");
+    }
+    if let Some(signal) = job.signal {
+        println!("Signal:   {signal}");
+    }
     if let Some(code) = job.exit_code {
         println!("Exit:     {code}");
     }
@@ -52,19 +58,7 @@ fn show_job_status(db: &Database, paths: &Paths, id: &str, json: bool) -> Result
     Ok(())
 }
 
-fn daemon_is_reachable(paths: &Paths) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::net::UnixStream::connect(paths.socket()).is_ok()
-    }
-
-    #[cfg(not(unix))]
-    {
-        paths.socket().exists()
-    }
-}
-
-fn show_system_status(db: &Database, paths: &Paths, json: bool) -> Result<()> {
+fn show_system_status(db: &Database, json: bool) -> Result<()> {
     // Use COUNT(*) queries instead of loading all jobs into memory
     let pending = db.count(Some(Status::Pending))?;
     let running = db.count(Some(Status::Running))?;
@@ -75,11 +69,8 @@ fn show_system_status(db: &Database, paths: &Paths, json: bool) -> Result<()> {
     let timeout = db.count(Some(Status::Timeout))?;
     let total = db.count(None)?;
 
-    let daemon_running = daemon_is_reachable(paths);
-
     if json {
         let status = serde_json::json!({
-            "daemon": daemon_running,
             "jobs": {
                 "pending": pending,
                 "running": running,
@@ -95,10 +86,6 @@ fn show_system_status(db: &Database, paths: &Paths, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!(
-        "Daemon:   {}",
-        if daemon_running { "running" } else { "stopped" }
-    );
     println!(
         "Jobs:     {} pending, {} running, {} completed, {} failed, {} stopped, {} interrupted, {} timeout ({} total)",
         pending, running, completed, failed, stopped, interrupted, timeout, total

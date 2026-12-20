@@ -1,7 +1,6 @@
-mod client;
 mod commands;
 mod core;
-mod daemon;
+mod supervisor;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -138,9 +137,9 @@ enum Commands {
         all: bool,
     },
 
-    /// Run the daemon (internal use)
+    /// Own a single execution (internal use)
     #[command(hide = true)]
-    Daemon,
+    Supervise,
 
     /// Generate shell completions
     Completions {
@@ -153,16 +152,8 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::WARN.into()),
-        )
-        .init();
-
-    match run().await {
+fn main() {
+    match run() {
         Ok(code) if code != 0 => std::process::exit(code),
         Ok(_) => {}
         Err(error) => {
@@ -176,7 +167,7 @@ async fn main() {
     }
 }
 
-async fn run() -> Result<i32> {
+fn run() -> Result<i32> {
     let cli = Cli::parse();
 
     let command = cli.command.unwrap_or(Commands::List {
@@ -195,9 +186,7 @@ async fn run() -> Result<i32> {
             key,
             wait,
             follow,
-        } => {
-            commands::run::execute(command, name, timeout, dir, key, wait, follow, cli.json).await?
-        }
+        } => commands::run::execute(command, name, timeout, dir, key, wait, follow, cli.json)?,
         Commands::List {
             status,
             failed,
@@ -216,14 +205,14 @@ async fn run() -> Result<i32> {
             tail,
             follow,
             pager,
-        } => commands::logs::execute(&id, tail, follow, pager).await?,
+        } => commands::logs::execute(&id, tail, follow, pager)?,
         Commands::Stop { id, force } => {
-            commands::stop::execute(id, force, cli.json).await?;
+            commands::stop::execute(id, force, cli.json)?;
             0
         }
-        Commands::Wait { id, timeout } => commands::wait::execute(id, timeout).await?,
+        Commands::Wait { id, timeout } => commands::wait::execute(id, timeout, cli.json)?,
         Commands::Retry { id } => {
-            commands::retry::execute(id, cli.json).await?;
+            commands::retry::execute(id, cli.json)?;
             0
         }
         Commands::Clean {
@@ -234,8 +223,8 @@ async fn run() -> Result<i32> {
             commands::clean::execute(&older_than, status, all)?;
             0
         }
-        Commands::Daemon => {
-            commands::daemon::execute().await?;
+        Commands::Supervise => {
+            supervisor::serve()?;
             0
         }
         Commands::Completions { shell, install } => {

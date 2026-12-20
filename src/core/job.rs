@@ -87,6 +87,8 @@ pub struct Job {
     pub cwd: PathBuf,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub retry_of: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -106,6 +108,8 @@ impl Job {
             cwd,
             pid: None,
             exit_code: None,
+            signal: None,
+            retry_of: None,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
@@ -114,18 +118,21 @@ impl Job {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn with_timeout(mut self, secs: u64) -> Self {
         self.timeout_secs = Some(secs);
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.idempotency_key = Some(key.into());

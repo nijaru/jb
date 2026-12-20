@@ -1,44 +1,27 @@
-use crate::client::DaemonClient;
-use crate::core::ipc::{Request, Response};
-use crate::core::{Database, Paths};
-use anyhow::Result;
+use crate::core::{Database, Paths, Status};
+use anyhow::{Result, ensure};
 
-pub async fn execute(id: String, json: bool) -> Result<()> {
-    let paths = Paths::new()?;
-    let db = Database::open(&paths)?;
+pub fn execute(id: String, json: bool) -> Result<()> {
+    let db = Database::open(&Paths::new()?)?;
     let job = db.resolve(&id)?;
-
-    if !job.status.is_terminal() {
-        anyhow::bail!(crate::core::UserError::new(format!(
-            "Cannot retry job {}: still {}",
-            job.short_id(),
-            job.status
-        )));
-    }
-
-    // Send to daemon
-    let mut client = DaemonClient::connect_or_start().await?;
-
-    let request = Request::Run {
-        command: job.command.clone(),
-        name: job.name.clone(),
-        cwd: job.cwd.to_string_lossy().to_string(),
-        project: job.project.to_string_lossy().to_string(),
+    ensure!(
+        job.status.is_terminal(),
+        "job {} is still {}",
+        job.id,
+        job.status
+    );
+    ensure!(
+        job.status != Status::Interrupted,
+        "cannot retry an interrupted job: verify the original command has stopped before submitting a new run"
+    );
+    let request = crate::supervisor::Submission {
+        command: job.command,
+        cwd: job.cwd,
+        project: job.project,
+        name: job.name,
         timeout_secs: job.timeout_secs,
-        idempotency_key: None, // Don't reuse idempotency key
+        idempotency_key: None,
+        retry_of: Some(job.id),
     };
-
-    match client.send(request).await? {
-        Response::Job(new_job) => {
-            if json {
-                println!("{}", serde_json::to_string(&new_job)?);
-            } else {
-                println!("{}", new_job.short_id());
-            }
-            Ok(())
-        }
-        Response::UserError(e) => anyhow::bail!(crate::core::UserError::new(e)),
-        Response::Error(e) => anyhow::bail!("{e}"),
-        _ => anyhow::bail!("Unexpected response from daemon"),
-    }
+    super::run::print_job(&crate::supervisor::submit(&request)?, json)
 }

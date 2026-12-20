@@ -5,7 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > [!NOTE]
-> This project is no longer maintained. Consider [Pitchfork](https://github.com/jdx/pitchfork) instead.
+> This checkout contains an unreleased rewrite for finite jobs. For long-running services, use [Pitchfork](https://github.com/jdx/pitchfork).
+> Finish existing jobs and stop the old daemon before upgrading. Don't run both versions against the same database.
 
 Run background jobs that survive terminal disconnect. Track status and retrieve output anytime.
 
@@ -71,7 +72,7 @@ Exit: 0
 - Shell completions (bash, zsh, fish)
 - JSON output (`--json`)
 - Survives terminal disconnect
-- Auto-starts one daemon per user
+- One detached supervisor per job, with no persistent daemon
 - Uses private state and log files
 - Rejects ambiguous job selectors instead of guessing
 - `jb run --wait`, `jb wait`, and `jb logs --follow` return the job outcome: 0 for success, the recorded failure code for failed jobs, 124 for timeout, and 1 for stopped/interrupted jobs
@@ -79,7 +80,11 @@ Exit: 0
 
 Job IDs may be abbreviated only when the prefix matches one job. Exact names resolve to the most recent job with that name; empty or ambiguous selectors are errors.
 
-Timeouts and manual stops terminate the whole process group. A timeout records `timeout`; a manual stop records `stopped`; `--force` skips the two-second graceful-stop window. If the daemon exits abruptly, active rows are recovered as `interrupted` on the next startup without signaling stored PIDs.
+Timeouts and manual stops terminate the whole process group. A timeout records `timeout`; a manual stop records `stopped`; `--force` skips the two-second graceful-stop window. If a supervisor dies, jb reports `interrupted` on the next observation. The command might still be running. Verify it has stopped before starting a new run; `retry` refuses interrupted jobs. jb never signals a stored PID.
+
+Each job runs through `/bin/sh -c` with the submitter’s environment. A retry uses the original command, directory and timeout, but the current environment. It gets a new ID and records the original ID as `retry_of`. Reusing `--key` returns the existing job if the command, directory, name and timeout match; otherwise it fails.
+
+`jb wait --timeout` only limits observation. Both kinds of timeout return 124. With `--json`, a wait deadline returns `{"wait_timeout":true,"job":...}` rather than a terminal job. If the shell dies by signal, the job records `signal` and returns 128 plus the signal number.
 
 ## vs nohup
 

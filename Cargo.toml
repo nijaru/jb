@@ -20,15 +20,13 @@ dirs = "6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.9"
 colored = "3"
+signal-hook = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["signal", "process", "fs"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["macros","process","rt-multi-thread","time","sync"] }
 tempfile = "3"
