@@ -6,8 +6,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-type WriterFn = Box<dyn FnOnce(&mut dyn Write) -> Result<()>>;
-
 fn should_colorize() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
@@ -15,12 +13,13 @@ fn should_colorize() -> bool {
 pub fn execute(id: &str, tail: Option<usize>, follow: bool, pager: bool) -> Result<i32> {
     let paths = Paths::new()?;
     let db = Database::open(&paths)?;
+    let _history = paths.observe_history()?;
 
     let job = db.resolve(id)?;
     let log_path = paths.log_file(&job.id);
 
     if follow {
-        return follow_logs(&db, &paths, &job.id, &log_path);
+        return follow_logs(&db, &paths, &job.id, &log_path, tail);
     }
 
     // Non-follow mode: read existing content
@@ -30,28 +29,12 @@ pub fn execute(id: &str, tail: Option<usize>, follow: bool, pager: bool) -> Resu
     }
 
     let colorize = should_colorize();
-    let use_pager = colorize && pager;
-
-    if let Some(n) = tail {
-        // Efficient tail: read last N lines without loading entire file
-        if use_pager {
-            output_with_pager(|| tail_lines_to_writer(&log_path, n, colorize))?;
-        } else {
-            let stdout = std::io::stdout();
-            let mut writer = stdout.lock();
-            tail_lines_to_writer(&log_path, n, colorize)(&mut writer)?;
-        }
+    let mut file = open_log(&log_path, tail)?;
+    if colorize && pager {
+        output_with_pager(|writer| print_log(&mut file, writer, true))?;
     } else {
-        // Stream entire file
-        if use_pager {
-            output_with_pager(|| stream_file_to_writer(&log_path, colorize))?;
-        } else {
-            let stdout = std::io::stdout();
-            let mut writer = stdout.lock();
-            stream_file_to_writer(&log_path, colorize)(&mut writer)?;
-        }
+        print_log(&mut file, &mut std::io::stdout().lock(), colorize)?;
     }
-
     Ok(0)
 }
 
@@ -72,7 +55,7 @@ fn colorize_line(line: &str) -> String {
 
 fn output_with_pager<F>(content_fn: F) -> Result<()>
 where
-    F: FnOnce() -> Box<dyn FnOnce(&mut dyn Write) -> Result<()>>,
+    F: FnOnce(&mut dyn Write) -> Result<()>,
 {
     let pager_env = std::env::var("PAGER").unwrap_or_else(|_| "less".to_string());
     let mut parts = pager_env.split_whitespace();
@@ -93,138 +76,84 @@ where
             // Pager not available, fall back to stdout
             let stdout = std::io::stdout();
             let mut writer = stdout.lock();
-            return content_fn()(&mut writer);
+            return content_fn(&mut writer);
         }
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = content_fn()(&mut stdin);
+        let _ = content_fn(&mut stdin);
     }
 
     let _ = child.wait();
     Ok(())
 }
 
-fn stream_file_to_writer(path: &Path, colorize: bool) -> WriterFn {
-    let path = path.to_path_buf();
-    Box::new(move |writer: &mut dyn Write| {
-        let file = std::fs::File::open(&path)?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = line?;
-            if colorize {
-                writeln!(writer, "{}", colorize_line(&line))?;
-            } else {
-                writeln!(writer, "{}", line)?;
-            }
+fn print_log(file: &mut std::fs::File, writer: &mut dyn Write, colorize: bool) -> Result<()> {
+    if colorize {
+        for line in BufReader::new(file).lines() {
+            writeln!(writer, "{}", colorize_line(&line?))?;
         }
-        Ok(())
-    })
-}
-
-fn tail_lines_to_writer(path: &Path, n: usize, colorize: bool) -> WriterFn {
-    let path = path.to_path_buf();
-    Box::new(move |writer: &mut dyn Write| tail_last_n_lines_to_writer(&path, n, colorize, writer))
-}
-
-/// Read last N lines from a file without loading the entire file into memory.
-/// Uses backward chunk reading to find line boundaries efficiently.
-fn tail_last_n_lines_to_writer(
-    path: &Path,
-    n: usize,
-    colorize: bool,
-    writer: &mut dyn Write,
-) -> Result<()> {
-    const CHUNK_SIZE: u64 = 8192;
-
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    if len == 0 || n == 0 {
-        return Ok(());
-    }
-
-    let mut newline_positions: Vec<u64> = Vec::with_capacity(n + 1);
-    let mut pos = len;
-
-    // Scan backwards to find newline positions
-    while pos > 0 && newline_positions.len() <= n {
-        let chunk_start = pos.saturating_sub(CHUNK_SIZE);
-        #[allow(clippy::cast_possible_truncation)]
-        let chunk_len = (pos - chunk_start) as usize;
-
-        file.seek(SeekFrom::Start(chunk_start))?;
-        let mut buf = vec![0u8; chunk_len];
-        file.read_exact(&mut buf)?;
-
-        // Scan chunk backwards for newlines
-        for (i, &byte) in buf.iter().enumerate().rev() {
-            if byte == b'\n' {
-                let abs_pos = chunk_start + i as u64;
-                // Don't count trailing newline at end of file
-                if abs_pos + 1 < len {
-                    newline_positions.push(abs_pos + 1); // Position after newline
-                }
-                if newline_positions.len() > n {
-                    break;
-                }
-            }
-        }
-
-        pos = chunk_start;
-    }
-
-    // Determine start position
-    // newline_positions stores positions AFTER each newline (line starts)
-    // To get last n lines, we need newline_positions[n-1] (0-indexed)
-    let start_pos = if newline_positions.len() >= n {
-        newline_positions[n - 1]
     } else {
-        0 // File has fewer than n lines, read from start
-    };
-
-    // Stream from start_pos to end
-    file.seek(SeekFrom::Start(start_pos))?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        if colorize {
-            writeln!(writer, "{}", colorize_line(&line))?;
-        } else {
-            writeln!(writer, "{}", line)?;
-        }
+        std::io::copy(file, writer)?;
     }
-
     Ok(())
 }
 
-fn follow_logs(db: &Database, paths: &Paths, job_id: &str, log_path: &Path) -> Result<i32> {
-    let colorize = should_colorize();
-    let mut output = std::io::stdout().lock();
-    let mut reader = None;
-    let mut line = Vec::new();
-    loop {
-        // Observe completion before draining so the last read includes all output.
-        let job = db.observe(paths, job_id)?;
-        if reader.is_none() && log_path.try_exists()? {
-            reader = Some(BufReader::new(std::fs::File::open(log_path)?));
-        }
-        if let Some(input) = &mut reader {
-            if colorize {
-                while input.read_until(b'\n', &mut line)? != 0 {
-                    if let Some(text) = line.strip_suffix(b"\n") {
-                        writeln!(output, "{}", colorize_line(&String::from_utf8_lossy(text)))?;
-                        line.clear();
-                    }
+// Find the tail once, then use the same cursor for history and live output.
+fn open_log(path: &Path, tail: Option<usize>) -> Result<std::fs::File> {
+    let mut file = std::fs::File::open(path)?;
+    let Some(mut remaining) = tail else {
+        return Ok(file);
+    };
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut end = len;
+    let mut buf = [0u8; 8192];
+    while end > 0 && remaining > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let chunk = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        for (i, &byte) in chunk.iter().enumerate().rev() {
+            let next = start + i as u64 + 1;
+            if byte == b'\n' && next < len {
+                remaining -= 1;
+                if remaining == 0 {
+                    file.seek(SeekFrom::Start(next))?;
+                    return Ok(file);
                 }
-            } else {
-                std::io::copy(input, &mut output)?;
             }
+        }
+        end = start;
+    }
+    file.seek(SeekFrom::Start(end))?;
+    Ok(file)
+}
+
+fn follow_logs(
+    db: &Database,
+    paths: &Paths,
+    job_id: &str,
+    log_path: &Path,
+    tail: Option<usize>,
+) -> Result<i32> {
+    // Tail applies to existing output only. Stream new bytes without waiting for
+    // line endings: progress bars and prompts often never emit a newline.
+    let mut file = if log_path.try_exists()? {
+        Some(open_log(log_path, tail)?)
+    } else {
+        None
+    };
+    let mut output = std::io::stdout().lock();
+    loop {
+        let job = db.observe(paths, job_id)?;
+        if file.is_none() && log_path.try_exists()? {
+            file = Some(std::fs::File::open(log_path)?);
+        }
+        if let Some(input) = &mut file {
+            std::io::copy(input, &mut output)?;
             output.flush()?;
         }
         if job.status.is_terminal() {
-            if !line.is_empty() {
-                writeln!(output, "{}", colorize_line(&String::from_utf8_lossy(&line)))?;
-            }
             return Ok(job.status.cli_exit_code(job.exit_code));
         }
         std::thread::sleep(Duration::from_millis(100));

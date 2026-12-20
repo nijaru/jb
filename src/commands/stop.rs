@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 pub fn execute(id: String, force: bool, json: bool) -> Result<()> {
     let paths = Paths::new()?;
     let db = Database::open(&paths)?;
+    let _history = paths.observe_history()?;
     let mut job = db.resolve(&id)?;
     if !job.status.is_terminal() {
         if let Err(err) = crate::supervisor::request_stop(&paths, &job.id, force)

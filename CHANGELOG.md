@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Replaced the shared daemon with one detached supervisor per execution.
+  Finish active jobs and stop the old daemon before upgrading.
+- Jobs inherit the caller's environment. Retries record their parent ID,
+  and interrupted jobs cannot be retried automatically.
+- Added signal details and structured wait timeouts. Conflicting uses of
+  an idempotency key now fail.
+- Live logs honor `--tail` and display progress without waiting for a newline.
+  Cleanup measures age from completion and refuses to race active readers.
+
 ## [0.0.17] - 2026-07-30
 
 ### Changed

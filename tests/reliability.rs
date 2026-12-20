@@ -405,3 +405,24 @@ async fn follow_drains_unterminated_output_and_returns_failure() {
     assert_eq!(output.stdout, b"first\nlast");
     assert_eq!(output.status.code(), Some(9));
 }
+
+#[tokio::test]
+async fn follow_honors_tail_and_preserves_partial_lines() {
+    let sandbox = Sandbox::new();
+    let id = job_id(
+        &sandbox
+            .run(&["run", "printf 'skip\\nkeep\\npartial'"])
+            .await,
+    );
+    assert!(sandbox.run(&["wait", &id]).await.status.success());
+    for (n, expected) in [
+        ("0", ""),
+        ("1", "partial"),
+        ("2", "keep\npartial"),
+        ("3", "skip\nkeep\npartial"),
+    ] {
+        let output = sandbox.run(&["logs", &id, "--tail", n, "--follow"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+}

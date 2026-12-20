@@ -254,7 +254,9 @@ impl Database {
             }
         };
 
-        let sql = format!("DELETE FROM jobs WHERE created_at < ?1 AND {status_clause}");
+        let sql = format!(
+            "DELETE FROM jobs WHERE COALESCE(finished_at, created_at) < ?1 AND {status_clause}"
+        );
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             params_vec.iter().map(std::convert::AsRef::as_ref).collect();
         let count = self.conn.execute(&sql, params_refs.as_slice())?;

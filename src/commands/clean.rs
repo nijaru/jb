@@ -39,6 +39,14 @@ fn delete_jobs(
         )));
     }
 
+    let history = std::fs::File::open(paths.logs_dir())?;
+    match history.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("history is in use; retry clean after active readers finish")
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     let count = db.delete_old(before, status_filter)?;
 
     // Clean up orphaned log files. Query the DB per-file rather than taking a
@@ -104,6 +112,24 @@ mod tests {
         let (db, paths, _tmp) = setup();
         let err = delete_jobs("1d", Some("pending".into()), false, &db, &paths).unwrap_err();
         assert!(err.to_string().contains("cannot clean"), "error: {err}");
+    }
+
+    #[test]
+    fn cleanup_respects_readers_and_completion_time() {
+        let (db, paths, _tmp) = setup();
+        let mut job = old_job("long", Status::Completed);
+        job.finished_at = Some(Utc::now());
+        db.insert(&job).unwrap();
+        let reader = paths.observe_history().unwrap();
+        assert!(
+            delete_jobs("0s", None, true, &db, &paths)
+                .unwrap_err()
+                .to_string()
+                .contains("in use")
+        );
+        drop(reader);
+        assert_eq!(delete_jobs("7d", None, false, &db, &paths).unwrap(), 0);
+        assert_eq!(delete_jobs("0s", None, true, &db, &paths).unwrap(), 1);
     }
 
     #[test]

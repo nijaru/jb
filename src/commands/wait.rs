@@ -17,6 +17,7 @@ pub fn wait(db: &Database, paths: &Paths, mut job: Job, timeout: Option<u64>) ->
 pub fn execute(id: String, timeout: Option<String>, json: bool) -> Result<i32> {
     let paths = Paths::new()?;
     let db = Database::open(&paths)?;
+    let _history = paths.observe_history()?;
     let timeout = timeout.as_deref().map(parse_duration).transpose()?;
     let job = wait(&db, &paths, db.resolve(&id)?, timeout)?;
     if !job.status.is_terminal() {

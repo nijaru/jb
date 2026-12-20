@@ -62,7 +62,7 @@ Exit: 0
 | `jb wait <id>` | Block until done |
 | `jb wait <id> --timeout 5m` | Bound the wait |
 | `jb retry <id>` | Re-run job |
-| `jb clean` | Remove old jobs |
+| `jb clean` | Remove old jobs by completion time |
 
 ## Features
 
@@ -85,6 +85,8 @@ Timeouts and manual stops terminate the whole process group. A timeout records `
 Each job runs through `/bin/sh -c` with the submitter’s environment. A retry uses the original command, directory and timeout, but the current environment. It gets a new ID and records the original ID as `retry_of`. Reusing `--key` returns the existing job if the command, directory, name and timeout match; otherwise it fails.
 
 `jb wait --timeout` only limits observation. Both kinds of timeout return 124. With `--json`, a wait deadline returns `{"wait_timeout":true,"job":...}` rather than a terminal job. If the shell dies by signal, the job records `signal` and returns 128 plus the signal number.
+
+`clean` refuses to delete history while `wait`, `stop`, or `logs` is reading it. `logs --follow` streams raw bytes, including partial lines; `--tail` limits only the initial history.
 
 ## vs nohup
 

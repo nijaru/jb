@@ -44,6 +44,13 @@ impl Paths {
         self.root.join("daemon.lock")
     }
 
+    /// Keep clean from deleting a result between process exit and observation.
+    pub fn observe_history(&self) -> anyhow::Result<std::fs::File> {
+        let dir = std::fs::File::open(self.logs_dir())?;
+        dir.lock_shared()?;
+        Ok(dir)
+    }
+
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         set_mode(&self.root, 0o700)?;
