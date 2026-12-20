@@ -223,6 +223,7 @@ fn execute(
     if let Some((status, _)) = cancellation(lease, shutdown)? {
         return Ok((status, None, None));
     }
+    db.use_nonblocking_writes()?;
     let spawned = (|| -> std::io::Result<Child> {
         let stdout = log.try_clone()?;
         let stderr = log.try_clone()?;
@@ -248,15 +249,16 @@ fn execute(
     let started = Instant::now();
     let pid = child.id();
     let result = (|| {
-        let marked = loop {
-            match db.mark_running(&job.id, pid) {
-                Ok(marked) => break marked,
-                Err(error) if is_transient_db_lock(&error) => std::thread::sleep(POLL),
-                Err(error) => return Err(error),
-            }
-        };
-        ensure!(marked, "job no longer pending");
+        let mut pending = true;
         loop {
+            if pending {
+                match db.mark_running(&job.id, pid) {
+                    Ok(true) => pending = false,
+                    Ok(false) => anyhow::bail!("job no longer pending"),
+                    Err(error) if is_transient_db_lock(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if let Some(exit) = child.try_wait()? {
                 let code = exit.code().or_else(|| exit.signal().map(|s| 128 + s));
                 return Ok((
@@ -312,4 +314,39 @@ fn graceful(child: &mut Child, lease: &File) -> Result<()> {
         std::thread::sleep(POLL);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_does_not_wait_for_running_update() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::with_root(tmp.path().to_owned());
+        let db = Database::open(&paths)?;
+        let cwd = tmp.path().to_owned();
+        let mut job = Job::new("abcd".into(), "sleep 3".into(), cwd.clone(), cwd);
+        job.timeout_secs = Some(1);
+        db.insert(&job)?;
+        let writer = rusqlite::Connection::open(paths.database())?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        // Release even on regression so the test fails instead of hanging.
+        let (release, done) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = done.recv_timeout(Duration::from_secs(5));
+            drop(writer);
+        });
+        let outcome = execute(
+            &db,
+            &job,
+            &tempfile::tempfile()?,
+            &AtomicBool::new(false),
+            tempfile::tempfile()?,
+        )?;
+        drop(release);
+        holder.join().unwrap();
+        assert_eq!(outcome.0, Status::Timeout);
+        Ok(())
+    }
 }

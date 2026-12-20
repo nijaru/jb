@@ -249,6 +249,12 @@ impl Database {
         Ok(jobs)
     }
 
+    /// The supervisor polls for contention alongside child exit and cancellation.
+    pub fn use_nonblocking_writes(&self) -> Result<()> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(())
+    }
+
     /// Claim a pending job for a child process.
     pub fn mark_running(&self, id: &str, pid: u32) -> Result<bool> {
         let updated = self.conn.execute(
