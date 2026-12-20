@@ -22,11 +22,16 @@ fn delete_jobs(
     paths: &Paths,
 ) -> Result<usize> {
     let duration_secs = parse_duration(older_than)?;
-    #[allow(clippy::cast_possible_wrap)] // durations won't exceed i64::MAX
+    let now = Utc::now();
     let before = if all {
-        Utc::now()
+        None
     } else {
-        Utc::now() - chrono::Duration::seconds(duration_secs as i64)
+        Some(
+            i64::try_from(duration_secs)
+                .ok()
+                .and_then(|seconds| now.checked_sub_signed(chrono::Duration::seconds(seconds)))
+                .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC),
+        )
     };
 
     let status_filter = status.map(|s| s.parse::<Status>()).transpose()?;
@@ -57,6 +62,9 @@ fn delete_jobs(
         for entry in std::fs::read_dir(&log_dir)? {
             let entry = entry?;
             let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("log") {
+                continue;
+            }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && db.get(stem)?.is_none()
             {
@@ -191,6 +199,24 @@ mod tests {
         let (db, paths, _tmp) = setup();
         let result = delete_jobs("7d", Some("bogus".into()), false, &db, &paths);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn huge_age_does_not_delete_recent_jobs() {
+        let (db, paths, _tmp) = setup();
+        db.insert(&job("recent", Status::Completed)).unwrap();
+        let count = delete_jobs("200000000000000d", None, false, &db, &paths).unwrap();
+        assert_eq!(count, 0);
+        assert!(db.get("recent").unwrap().is_some());
+    }
+
+    #[test]
+    fn orphan_cleanup_leaves_non_log_files_alone() {
+        let (db, paths, _tmp) = setup();
+        let notes = paths.logs_dir().join("notes.txt");
+        std::fs::write(&notes, "keep").unwrap();
+        delete_jobs("7d", None, false, &db, &paths).unwrap();
+        assert!(notes.exists());
     }
 
     #[test]

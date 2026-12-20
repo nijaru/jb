@@ -12,6 +12,21 @@ All notable changes to this project will be documented in this file.
   an idempotency key now fail.
 - Live logs honor `--tail` and display progress without waiting for a newline.
   Cleanup measures age from completion and refuses to race active readers.
+- Hardened admission and finalization with the history lock so cleanup cannot
+  race log creation or control-file removal; reused IDs cannot unlink another
+  job's control file. Supervisors release the lock after short admission and
+  terminal publication, so `clean` still works while a job runs.
+- Log preparation now happens before a job becomes visible, avoiding a follower
+  truncation race. Launch failures record `failed` instead of `interrupted`,
+  and transient database locks during admission or completion are retried.
+- Fixed `logs --pager` when colors are disabled, preserved non-UTF-8 logs,
+  CRLF, and missing trailing newlines when colorizing, and made `status` line
+  counting byte-safe. `--follow` now rejects `--json` and conflicts with `--wait`.
+- Clean rejects out-of-range age thresholds without deleting recent jobs and
+  only removes orphaned `.log` files. Schema migrations are idempotent, newer
+  schemas are refused, and new commands hold the legacy daemon lock while active.
+- Empty names and retries with missing original directories fail before a job
+  is created. System status uses one grouped query instead of seven counts.
 
 ## [0.0.17] - 2026-07-30
 

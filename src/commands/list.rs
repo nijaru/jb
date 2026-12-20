@@ -37,6 +37,19 @@ pub fn execute(
     };
 
     let jobs = query_jobs(status, limit, all, &db)?;
+    let mut jobs = jobs
+        .into_iter()
+        .map(|job| {
+            if job.status.is_terminal() {
+                Ok(job)
+            } else {
+                db.observe(&paths, &job.id)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(filter) = status {
+        jobs.retain(|job| job.status == filter);
+    }
 
     if json {
         println!("{}", serde_json::to_string(&jobs)?);

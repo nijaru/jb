@@ -1,6 +1,8 @@
 //! One detached owner per execution. A locked file proves ownership without
 //! trusting a saved PID. Only the owner ever signals the child's process group.
-use crate::core::{Database, Job, Paths, Status, kill_process_group, process_group_exists};
+use crate::core::{
+    Database, Job, Paths, Status, kill_process_group, process_group_exists, remove_file_if_same,
+};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -35,9 +37,11 @@ pub fn submit(job: &Submission) -> Result<Job> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    serde_json::to_writer(owner.stdin.take().unwrap(), job)?;
+    let mut input = owner.stdin.take().expect("piped supervisor stdin");
+    serde_json::to_writer(&mut input, job)?;
+    drop(input);
     let mut line = String::new();
-    BufReader::new(owner.stdout.take().unwrap()).read_line(&mut line)?;
+    BufReader::new(owner.stdout.take().expect("piped supervisor stdout")).read_line(&mut line)?;
     ensure!(
         !line.is_empty(),
         "supervisor exited before confirming submission"
@@ -48,11 +52,9 @@ pub fn submit(job: &Submission) -> Result<Job> {
 
 // A disconnected submitter must not abort an admitted job.
 fn reply(value: Result<&Job, String>) {
-    let _ = writeln!(
-        std::io::stdout(),
-        "{}",
-        serde_json::to_string(&value).unwrap()
-    );
+    if let Ok(encoded) = serde_json::to_string(&value) {
+        let _ = writeln!(std::io::stdout(), "{encoded}");
+    }
 }
 
 pub fn serve() -> Result<()> {
@@ -70,6 +72,10 @@ fn supervise() -> Result<()> {
     let request: Submission = serde_json::from_reader(std::io::stdin())?;
     let paths = Paths::new()?;
     let db = Database::open(&paths)?;
+    // Clean takes the exclusive directory lock before removing log files.
+    // Holding it across admission keeps a newly committed log row visible to
+    // clean before the lock is released.
+    let history = paths.observe_history()?;
     let tx = db.admission()?;
     if let Some(key) = &request.idempotency_key
         && let Some(existing) = db.get_by_idempotency_key(key)?
@@ -86,6 +92,7 @@ fn supervise() -> Result<()> {
         return Ok(());
     }
     if let Some(name) = &request.name {
+        ensure!(!name.is_empty(), "job name cannot be empty");
         ensure!(
             db.name_in_use(name)?.is_none(),
             "name '{name}' is already active"
@@ -111,11 +118,48 @@ fn supervise() -> Result<()> {
         .open(&control)?;
     lease.try_lock()?;
     lease.set_len(0)?;
-    db.insert(&job)?;
-    tx.commit()?;
+    if let Err(error) = paths.secure_file(&control) {
+        let _ = std::fs::remove_file(&control);
+        return Err(error);
+    }
+
+    // Prepare the log before the caller can observe the job. Opening it after
+    // replying would race a follower against truncation of a reused filename.
+    let log_path = paths.log_file(&job.id);
+    let log = match File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&log_path)
+    {
+        Ok(log) => match paths.secure_file(&log_path) {
+            Ok(()) => log,
+            Err(error) => {
+                let _ = std::fs::remove_file(&log_path);
+                let _ = std::fs::remove_file(&control);
+                return Err(error);
+            }
+        },
+        Err(error) => {
+            let _ = std::fs::remove_file(&control);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = db.insert(&job) {
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&control);
+        return Err(error);
+    }
+    if let Err(error) = tx.commit() {
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&control);
+        return Err(error.into());
+    }
+    drop(history);
     reply(Ok(&job));
 
-    let outcome = execute(&db, &paths, &job, &lease, &shutdown);
+    let outcome = execute(&db, &job, &lease, &shutdown, log);
     let (status, code, signal) = match outcome {
         Ok(result) => result,
         Err(error) => {
@@ -125,21 +169,29 @@ fn supervise() -> Result<()> {
             (Status::Interrupted, None, None)
         }
     };
+    // Keep clean from deleting the terminal row until its control file is
+    // gone, so the same ID cannot be admitted while we still hold the lease.
+    let _history = paths.observe_history()?;
     loop {
         match db.finish_with_signal(&job.id, status, code, signal) {
             Ok(_) => break,
-            Err(e)
-                if e.downcast_ref::<rusqlite::Error>()
-                    .and_then(rusqlite::Error::sqlite_error_code)
-                    == Some(rusqlite::ErrorCode::DatabaseBusy) =>
-            {
-                continue;
+            Err(error) if is_transient_db_lock(&error) => {
+                std::thread::sleep(POLL);
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
     }
-    std::fs::remove_file(control)?;
+    remove_file_if_same(&control, &lease)?;
     Ok(())
+}
+
+fn is_transient_db_lock(error: &anyhow::Error) -> bool {
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 // Independent bytes let force escalate a graceful stop without a lost update.
@@ -152,7 +204,7 @@ pub fn request_stop(paths: &Paths, id: &str, force: bool) -> Result<()> {
 fn cancellation(lease: &File, shutdown: &AtomicBool) -> Result<Option<(Status, bool)>> {
     let mut flags = [0; 2];
     lease.read_at(&mut flags, 0)?;
-    Ok(if shutdown.load(Ordering::Relaxed) {
+    Ok(if shutdown.load(Ordering::Acquire) {
         Some((Status::Interrupted, false))
     } else if flags != [0, 0] {
         Some((Status::Stopped, flags[1] != 0))
@@ -163,33 +215,47 @@ fn cancellation(lease: &File, shutdown: &AtomicBool) -> Result<Option<(Status, b
 
 fn execute(
     db: &Database,
-    paths: &Paths,
     job: &Job,
     lease: &File,
     shutdown: &AtomicBool,
+    mut log: File,
 ) -> Result<(Status, Option<i32>, Option<i32>)> {
-    let log = File::options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(paths.log_file(&job.id))?;
     if let Some((status, _)) = cancellation(lease, shutdown)? {
         return Ok((status, None, None));
     }
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", &job.command])
-        .current_dir(&job.cwd)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .context("launch command")?;
+    let spawned = (|| -> std::io::Result<Child> {
+        let stdout = log.try_clone()?;
+        let stderr = log.try_clone()?;
+        Command::new("/bin/sh")
+            .args(["-c", &job.command])
+            .current_dir(&job.cwd)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .process_group(0)
+            .spawn()
+    })();
+    let mut child = match spawned {
+        Ok(child) => {
+            drop(log);
+            child
+        }
+        Err(error) => {
+            let _ = writeln!(&mut log, "jb: launch command: {error}");
+            return Ok((Status::Failed, None, None));
+        }
+    };
     let started = Instant::now();
     let pid = child.id();
     let result = (|| {
-        ensure!(db.mark_running(&job.id, pid)?, "job no longer pending");
+        let marked = loop {
+            match db.mark_running(&job.id, pid) {
+                Ok(marked) => break marked,
+                Err(error) if is_transient_db_lock(&error) => std::thread::sleep(POLL),
+                Err(error) => return Err(error),
+            }
+        };
+        ensure!(marked, "job no longer pending");
         loop {
             if let Some(exit) = child.try_wait()? {
                 let code = exit.code().or_else(|| exit.signal().map(|s| 128 + s));
@@ -218,23 +284,29 @@ fn execute(
         }
     })();
     // Also reap descendants left in the group after a normal leader exit.
-    if process_group_exists(pid)? {
-        kill_process_group(pid, true)?;
+    if process_group_exists(pid).with_context(|| format!("check process group {pid}"))? {
+        kill_process_group(pid, true).with_context(|| format!("kill process group {pid}"))?;
     }
     child.wait()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while process_group_exists(pid)? && Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_group_exists(pid).with_context(|| format!("check process group {pid}"))? {
+        if Instant::now() >= deadline {
+            anyhow::bail!("process group {pid} survived termination");
+        }
         std::thread::sleep(POLL);
     }
     result
 }
 
 fn graceful(child: &mut Child, lease: &File) -> Result<()> {
-    kill_process_group(child.id(), false)?;
+    kill_process_group(child.id(), false)
+        .with_context(|| format!("send TERM to process group {}", child.id()))?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         child.try_wait()?;
-        if !process_group_exists(child.id())? || lease.metadata()?.len() > 1 {
+        let exists = process_group_exists(child.id())
+            .with_context(|| format!("check process group {}", child.id()))?;
+        if !exists || lease.metadata()?.len() > 1 {
             break;
         }
         std::thread::sleep(POLL);

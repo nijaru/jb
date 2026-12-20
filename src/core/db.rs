@@ -1,28 +1,46 @@
-use crate::core::Paths;
 use crate::core::error::UserError;
 use crate::core::job::{Job, Status};
+use crate::core::{Paths, remove_file_if_same};
 use anyhow::{Result, bail};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
+
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct Database {
     conn: Connection,
+    // A shared lock keeps a legacy daemon from starting while new-format
+    // clients or supervisors are using the database.
+    _legacy_lock: File,
 }
 
 impl Database {
     pub fn open(paths: &Paths) -> Result<Self> {
         paths.ensure_dirs()?;
+        let legacy_lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.legacy_lock())?;
+        paths.secure_file(&paths.legacy_lock())?;
+        match legacy_lock.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                bail!("stop the legacy jb daemon before upgrading");
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+
         let conn = Connection::open(paths.database())?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         paths.secure_file(&paths.database())?;
-        let db = Self { conn };
-        if let Ok(file) = std::fs::File::open(paths.legacy_lock()) {
-            anyhow::ensure!(
-                file.try_lock_shared().is_ok(),
-                "stop the legacy jb daemon before upgrading"
-            );
-        }
+        let db = Self {
+            conn,
+            _legacy_lock: legacy_lock,
+        };
         db.init_schema()?;
         db.recover_orphans(paths)?;
         Ok(db)
@@ -35,44 +53,84 @@ impl Database {
         )?)
     }
 
+    fn user_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?)
+    }
+
     fn init_schema(&self) -> Result<()> {
-        let version = || {
-            self.conn
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-        };
-        if version()? != 0 {
+        let version = self.user_version()?;
+        if version > SCHEMA_VERSION {
+            bail!(
+                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            );
+        }
+        if version == SCHEMA_VERSION {
             return Ok(());
         }
         let tx = self.admission()?;
-        if version()? != 0 {
-            return Ok(());
-        }
-        tx.execute_batch(
-            r"
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                name TEXT,
-                command TEXT NOT NULL,
-                status TEXT NOT NULL,
-                project TEXT NOT NULL,
-                cwd TEXT NOT NULL,
-                pid INTEGER,
-                exit_code INTEGER,
-                created_at TEXT NOT NULL,
-                started_at TEXT,
-                finished_at TEXT,
-                timeout_secs INTEGER,
-                idempotency_key TEXT UNIQUE
+        let version = self.user_version()?;
+        if version > SCHEMA_VERSION {
+            bail!(
+                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
-
-            ALTER TABLE jobs ADD COLUMN retry_of TEXT;
-            ALTER TABLE jobs ADD COLUMN signal INTEGER;
-            PRAGMA user_version = 1;
-            CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-            CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project);
-            CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
-            ",
-        )?;
+        }
+        if version < 1 {
+            tx.execute_batch(
+                r"
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    name TEXT,
+                    command TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    pid INTEGER,
+                    exit_code INTEGER,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    timeout_secs INTEGER,
+                    idempotency_key TEXT UNIQUE,
+                    retry_of TEXT,
+                    signal INTEGER
+                );
+                ",
+            )?;
+            let columns = {
+                let mut stmt = tx.prepare("PRAGMA table_info(jobs)")?;
+                let mut columns = std::collections::HashSet::new();
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    columns.insert(row.get::<_, String>(1)?);
+                }
+                columns
+            };
+            if !columns.contains("retry_of") {
+                tx.execute_batch("ALTER TABLE jobs ADD COLUMN retry_of TEXT;")?;
+            }
+            if !columns.contains("signal") {
+                tx.execute_batch("ALTER TABLE jobs ADD COLUMN signal INTEGER;")?;
+            }
+            tx.execute_batch(
+                r"
+                CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+                CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project);
+                CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
+                PRAGMA user_version = 1;
+                ",
+            )?;
+        }
+        if version < 2 {
+            tx.execute_batch(
+                r"
+                CREATE INDEX IF NOT EXISTS idx_jobs_name_created_at
+                    ON jobs(name, created_at DESC);
+                PRAGMA user_version = 2;
+                ",
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -131,7 +189,9 @@ impl Database {
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<Vec<Job>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM jobs WHERE name = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM jobs WHERE name = ?1 ORDER BY created_at DESC")?;
         let jobs = stmt
             .query_map(params![name], Self::row_to_job)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -174,8 +234,10 @@ impl Database {
 
         // SQLite treats LIMIT -1 as no limit, so we can always parameterize
         sql.push_str(" ORDER BY created_at DESC LIMIT ?");
-        #[allow(clippy::cast_possible_truncation)] // limits are always small
-        let limit_val: i64 = limit.map_or(-1, |n| n as i64);
+        let limit_val: i64 = match limit {
+            Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            None => -1,
+        };
         params_vec.push(Box::new(limit_val));
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -219,7 +281,8 @@ impl Database {
                 status.as_str(),
                 chrono::Utc::now().to_rfc3339(),
                 exit_code,
-                id,signal
+                id,
+                signal
             ],
         )?;
         Ok(updated > 0)
@@ -227,36 +290,43 @@ impl Database {
 
     pub fn delete_old(
         &self,
-        before: chrono::DateTime<chrono::Utc>,
+        before: Option<chrono::DateTime<chrono::Utc>>,
         status: Option<Status>,
     ) -> Result<usize> {
         // If a specific status is requested, verify it's a terminal status; otherwise
         // match any terminal status. Both branches derive the set from Status::terminal_strs.
         let terminal = Status::terminal_strs();
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(before.to_rfc3339())];
-        let status_clause = match status {
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut clauses = Vec::new();
+        if let Some(before) = before {
+            params_vec.push(Box::new(before.to_rfc3339()));
+            clauses.push(format!(
+                "COALESCE(finished_at, created_at) < ?{}",
+                params_vec.len()
+            ));
+        }
+        match status {
             Some(s) => {
                 if !s.is_terminal() {
                     return Ok(0);
                 }
                 params_vec.push(Box::new(s.as_str().to_string()));
-                "status = ?2".to_string()
+                clauses.push(format!("status = ?{}", params_vec.len()));
             }
             None => {
-                let placeholders = (2..2 + terminal.len())
+                let start = params_vec.len() + 1;
+                let placeholders = (start..start + terminal.len())
                     .map(|i| format!("?{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
                 for t in terminal {
                     params_vec.push(Box::new((*t).to_string()));
                 }
-                format!("status IN ({placeholders})")
+                clauses.push(format!("status IN ({placeholders})"));
             }
-        };
+        }
 
-        let sql = format!(
-            "DELETE FROM jobs WHERE COALESCE(finished_at, created_at) < ?1 AND {status_clause}"
-        );
+        let sql = format!("DELETE FROM jobs WHERE {}", clauses.join(" AND "));
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             params_vec.iter().map(std::convert::AsRef::as_ref).collect();
         let count = self.conn.execute(&sql, params_refs.as_slice())?;
@@ -328,23 +398,32 @@ impl Database {
         Ok(count > 0)
     }
 
-    pub fn count(&self, status: Option<Status>) -> Result<usize> {
-        let (sql, params_vec): (&str, Vec<Box<dyn rusqlite::ToSql>>) = match status {
-            Some(s) => (
-                "SELECT COUNT(*) FROM jobs WHERE status = ?1",
-                vec![Box::new(s.as_str().to_string())],
-            ),
-            None => ("SELECT COUNT(*) FROM jobs", vec![]),
-        };
-
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_vec.iter().map(std::convert::AsRef::as_ref).collect();
-
-        let count: i64 = self
+    pub fn counts(&self) -> Result<std::collections::HashMap<Status, usize>> {
+        let mut stmt = self
             .conn
-            .query_row(sql, params_refs.as_slice(), |row| row.get(0))?;
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-        Ok(count as usize)
+            .prepare("SELECT status, COUNT(*) FROM jobs GROUP BY status")?;
+        let rows = stmt.query_map([], |row| {
+            let raw = row.get::<_, String>(0)?;
+            let status = raw.parse::<Status>().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error.to_string(),
+                    )),
+                )
+            })?;
+            let count = row.get::<_, i64>(1)?;
+            Ok((status, count))
+        })?;
+        let mut counts = std::collections::HashMap::new();
+        for row in rows {
+            let (status, count) = row?;
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            counts.insert(status, count as usize);
+        }
+        Ok(counts)
     }
 
     /// Resolve a user selector without silently choosing an ambiguous ID.
@@ -358,10 +437,9 @@ impl Database {
             return Ok(job);
         }
 
-        let mut by_name = self.get_by_name(selector)?;
-        if !by_name.is_empty() {
-            by_name.sort_by_key(|job| std::cmp::Reverse(job.created_at));
-            return Ok(by_name.into_iter().next().expect("non-empty name results"));
+        let by_name = self.get_by_name(selector)?;
+        if let Some(job) = by_name.into_iter().next() {
+            return Ok(job);
         }
 
         let matches = self.get_prefix(selector)?;
@@ -417,7 +495,6 @@ impl Database {
     }
 
     fn owner_active(&self, paths: &Paths, id: &str) -> Result<bool> {
-        use std::fs::{File, TryLockError};
         let path = paths.control(id);
         let _lease = match File::open(&path) {
             Ok(file) => match file.try_lock() {
@@ -428,8 +505,11 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        if self.finish(id, Status::Interrupted, None)? {
-            let _ = std::fs::remove_file(path);
+        // Serialize with clean before publishing and unlinking the lease.
+        let _history = paths.observe_history()?;
+        let _ = self.finish(id, Status::Interrupted, None)?;
+        if let Some(lease) = &_lease {
+            remove_file_if_same(&path, lease)?;
         }
         Ok(false)
     }
@@ -652,6 +732,58 @@ mod tests {
     }
 
     #[test]
+    fn rejects_newer_schema_versions() {
+        let (db, tmp) = test_db();
+        db.conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        drop(db);
+        let error = Database::open(&Paths::with_root(tmp.path().to_owned()))
+            .err()
+            .expect("newer schema must be rejected");
+        assert!(error.to_string().contains("newer"), "error: {error}");
+    }
+
+    #[test]
+    fn migration_is_idempotent_when_columns_already_exist() {
+        let (db, tmp) = test_db();
+        db.insert(&create_test_job("keep", Status::Completed))
+            .unwrap();
+        db.conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+        drop(db);
+        let db = Database::open(&Paths::with_root(tmp.path().to_owned())).unwrap();
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        assert!(db.get("keep").unwrap().is_some());
+    }
+
+    #[test]
+    fn legacy_daemon_lock_is_respected_and_held() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths::with_root(tmp.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let daemon_lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.legacy_lock())
+            .unwrap();
+        daemon_lock.try_lock().unwrap();
+        let error = Database::open(&Paths::with_root(tmp.path().to_path_buf()))
+            .err()
+            .expect("legacy daemon must block new clients");
+        assert!(error.to_string().contains("legacy"), "error: {error}");
+        drop(daemon_lock);
+
+        let db = Database::open(&Paths::with_root(tmp.path().to_path_buf())).unwrap();
+        let second = File::open(paths.legacy_lock()).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(db);
+        second.try_lock().unwrap();
+    }
+
+    #[test]
     fn test_corrupt_status_is_rejected() {
         let (db, _tmp) = test_db();
         db.insert(&create_test_job("abc1", Status::Completed))
@@ -718,27 +850,19 @@ mod tests {
     }
 
     #[test]
-    fn test_count_all() {
+    fn test_counts() {
         let (db, _tmp) = test_db();
-        assert_eq!(db.count(None).unwrap(), 0);
+        assert!(db.counts().unwrap().is_empty());
 
-        db.insert(&create_test_job("a", Status::Running)).unwrap();
-        db.insert(&create_test_job("b", Status::Completed)).unwrap();
-        db.insert(&create_test_job("c", Status::Failed)).unwrap();
-
-        assert_eq!(db.count(None).unwrap(), 3);
-    }
-
-    #[test]
-    fn test_count_by_status() {
-        let (db, _tmp) = test_db();
         db.insert(&create_test_job("a", Status::Running)).unwrap();
         db.insert(&create_test_job("b", Status::Running)).unwrap();
         db.insert(&create_test_job("c", Status::Failed)).unwrap();
 
-        assert_eq!(db.count(Some(Status::Running)).unwrap(), 2);
-        assert_eq!(db.count(Some(Status::Failed)).unwrap(), 1);
-        assert_eq!(db.count(Some(Status::Completed)).unwrap(), 0);
+        let counts = db.counts().unwrap();
+        assert_eq!(counts.get(&Status::Running), Some(&2));
+        assert_eq!(counts.get(&Status::Failed), Some(&1));
+        assert_eq!(counts.get(&Status::Completed), None);
+        assert_eq!(counts.values().sum::<usize>(), 3);
     }
 
     #[test]

@@ -426,3 +426,104 @@ async fn follow_honors_tail_and_preserves_partial_lines() {
         assert_eq!(output.stdout, expected.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn status_and_logs_handle_binary_output() {
+    let sandbox = Sandbox::new();
+    let id = job_id(&sandbox.run(&["run", r"printf '\377\npartial'"]).await);
+    assert!(sandbox.run(&["wait", &id]).await.status.success());
+
+    let status = sandbox.run(&["status", &id]).await;
+    assert!(status.status.success(), "status failed: {status:?}");
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(text.contains("Output:   2 lines"), "status: {text}");
+
+    let logs = sandbox.run(&["logs", &id]).await;
+    assert!(logs.status.success(), "logs failed: {logs:?}");
+    assert_eq!(logs.stdout, b"\xff\npartial");
+}
+
+#[tokio::test]
+async fn retry_rejects_missing_working_directory_without_adding_a_job() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.home_path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let work_arg = work.to_str().unwrap();
+    let id = job_id(
+        &sandbox
+            .run(&["run", "true", "--dir", work_arg, "--wait"])
+            .await,
+    );
+    let before = sandbox.run(&["list", "--all", "--json"]).await;
+    let before_count = serde_json::from_slice::<Vec<Value>>(&before.stdout)
+        .unwrap()
+        .len();
+    std::fs::remove_dir(&work).unwrap();
+
+    let retry = sandbox.run(&["retry", &id]).await;
+    assert!(!retry.status.success(), "retry should fail: {retry:?}");
+    let after = sandbox.run(&["list", "--all", "--json"]).await;
+    let after_count = serde_json::from_slice::<Vec<Value>>(&after.stdout)
+        .unwrap()
+        .len();
+    assert_eq!(before_count, after_count);
+}
+
+#[tokio::test]
+async fn clean_keeps_active_job_logs_and_succeeds_while_job_runs() {
+    let sandbox = Sandbox::new();
+    let id = job_id(&sandbox.run(&["run", "sleep 30"]).await);
+    let _ = running_job(&sandbox, &id).await;
+
+    let clean = sandbox.run(&["clean", "--all"]).await;
+    assert!(clean.status.success(), "clean failed: {clean:?}");
+    let status = sandbox.run(&["status", &id, "--json"]).await;
+    assert!(status.status.success());
+    let job: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(job["status"], "running");
+    assert!(sandbox.run(&["stop", &id]).await.status.success());
+}
+
+#[tokio::test]
+async fn empty_names_are_rejected_without_creating_jobs() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["run", "true", "--name", ""]).await;
+    assert!(!output.status.success());
+    let list = sandbox.run(&["list", "--all", "--json"]).await;
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&list.stdout)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pager_runs_even_without_color_or_a_tty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let id = job_id(&sandbox.run(&["run", "echo hello"]).await);
+    assert!(sandbox.run(&["wait", &id]).await.status.success());
+
+    let marker = sandbox.home_path().join("pager-ran");
+    let pager = sandbox.home_path().join("pager.sh");
+    std::fs::write(
+        &pager,
+        format!("#!/bin/sh\nprintf ran > '{}'\ncat\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pager, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_jb"))
+        .args(["logs", &id, "--pager"])
+        .env("HOME", sandbox.home_path())
+        .env("NO_COLOR", "1")
+        .env("PAGER", &pager)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "pager failed: {output:?}");
+    assert_eq!(output.stdout, b"hello\n");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ran");
+}

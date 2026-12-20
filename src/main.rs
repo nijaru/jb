@@ -48,7 +48,7 @@ enum Commands {
         wait: bool,
 
         /// Follow output until job completes
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "wait")]
         follow: bool,
     },
 
@@ -157,10 +157,18 @@ fn main() {
         Ok(code) if code != 0 => std::process::exit(code),
         Ok(_) => {}
         Err(error) => {
+            let broken_pipe = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            });
+            if broken_pipe {
+                std::process::exit(0);
+            }
             if let Some(user_err) = error.downcast_ref::<UserError>() {
                 eprintln!("Error: {user_err}");
             } else {
-                eprintln!("Error: {error:?}");
+                eprintln!("Error: {error:#}");
             }
             std::process::exit(1);
         }

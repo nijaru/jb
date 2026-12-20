@@ -1,5 +1,5 @@
-use crate::core::{Job, detect_project, parse_duration};
-use anyhow::{Context, Result};
+use crate::core::{Job, UserError, detect_project, parse_duration};
+use anyhow::{Context, Result, bail, ensure};
 use std::env;
 use std::path::PathBuf;
 
@@ -14,10 +14,19 @@ pub fn execute(
     follow: bool,
     json: bool,
 ) -> Result<i32> {
+    if follow && json {
+        bail!(UserError::new(
+            "--follow cannot be combined with --json; use --wait --json"
+        ));
+    }
     let cwd = match dir {
-        Some(dir) => PathBuf::from(&dir)
-            .canonicalize()
-            .with_context(|| format!("directory not found: {dir}"))?,
+        Some(dir) => {
+            let cwd = PathBuf::from(&dir)
+                .canonicalize()
+                .with_context(|| format!("directory not found: {dir}"))?;
+            ensure!(cwd.is_dir(), "not a directory: {dir}");
+            cwd
+        }
         None => env::current_dir()?,
     };
     let project = detect_project(&cwd);

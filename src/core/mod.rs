@@ -28,10 +28,13 @@ pub fn kill_process_group(pid: u32, force: bool) -> anyhow::Result<()> {
         } else {
             Signal::SIGTERM
         };
-        #[allow(clippy::cast_possible_wrap)]
-        let pid = Pid::from_raw(pid as i32);
+        let raw = i32::try_from(pid).map_err(|_| anyhow::anyhow!("invalid process group {pid}"))?;
+        let pid = Pid::from_raw(raw);
         match killpg(pid, signal) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            // macOS reports EPERM for a process group containing only zombies.
+            #[cfg(target_os = "macos")]
+            Err(Errno::EPERM) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -55,11 +58,14 @@ pub fn process_group_exists(pid: u32) -> anyhow::Result<bool> {
             return Ok(false);
         }
 
-        #[allow(clippy::cast_possible_wrap)]
-        let pid = Pid::from_raw(pid as i32);
+        let raw = i32::try_from(pid).map_err(|_| anyhow::anyhow!("invalid process group {pid}"))?;
+        let pid = Pid::from_raw(raw);
         match killpg(pid, None) {
             Ok(()) => Ok(true),
             Err(Errno::ESRCH) => Ok(false),
+            // macOS reports EPERM when only zombies remain in the group.
+            #[cfg(target_os = "macos")]
+            Err(Errno::EPERM) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -68,6 +74,31 @@ pub fn process_group_exists(pid: u32) -> anyhow::Result<bool> {
     {
         let _ = pid;
         Ok(false)
+    }
+}
+
+/// Remove `path` only if it still refers to the open file. This prevents a
+/// finishing owner from unlinking a new job's control file after ID reuse.
+pub fn remove_file_if_same(path: &std::path::Path, file: &std::fs::File) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let opened = file.metadata()?;
+        let current = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Ok(());
+        }
+    }
+
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

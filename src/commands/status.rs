@@ -4,6 +4,7 @@ use anyhow::Result;
 pub fn execute(id: Option<String>, json: bool) -> Result<()> {
     let paths = Paths::new()?;
     let db = Database::open(&paths)?;
+    let _history = paths.observe_history()?;
 
     match id {
         Some(id) => show_job_status(&db, &paths, &id, json),
@@ -12,7 +13,8 @@ pub fn execute(id: Option<String>, json: bool) -> Result<()> {
 }
 
 fn show_job_status(db: &Database, paths: &Paths, id: &str, json: bool) -> Result<()> {
-    let job = db.resolve(id)?;
+    let resolved = db.resolve(id)?;
+    let job = db.observe(paths, &resolved.id)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&job)?);
@@ -46,28 +48,53 @@ fn show_job_status(db: &Database, paths: &Paths, id: &str, json: bool) -> Result
     if let Some(code) = job.exit_code {
         println!("Exit:     {code}");
     }
-    let log_path = paths.log_file(&job.id);
-    if log_path.exists() {
-        use std::io::BufRead;
-        let lines = std::io::BufReader::new(std::fs::File::open(&log_path)?)
-            .lines()
-            .count();
+    if let Some(lines) = count_lines(&paths.log_file(&job.id))? {
         println!("Output:   {lines} lines");
     }
 
     Ok(())
 }
 
+fn count_lines(path: &std::path::Path) -> Result<Option<u64>> {
+    use std::io::Read;
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut buf = [0u8; 8192];
+    let mut lines = 0u64;
+    let mut last = None;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        for &byte in &buf[..read] {
+            if byte == b'\n' {
+                lines += 1;
+            }
+            last = Some(byte);
+        }
+    }
+    if last.is_some_and(|byte| byte != b'\n') {
+        lines += 1;
+    }
+    Ok(Some(lines))
+}
+
 fn show_system_status(db: &Database, json: bool) -> Result<()> {
-    // Use COUNT(*) queries instead of loading all jobs into memory
-    let pending = db.count(Some(Status::Pending))?;
-    let running = db.count(Some(Status::Running))?;
-    let completed = db.count(Some(Status::Completed))?;
-    let failed = db.count(Some(Status::Failed))?;
-    let stopped = db.count(Some(Status::Stopped))?;
-    let interrupted = db.count(Some(Status::Interrupted))?;
-    let timeout = db.count(Some(Status::Timeout))?;
-    let total = db.count(None)?;
+    let counts = db.counts()?;
+    let count = |status: Status| counts.get(&status).copied().unwrap_or(0);
+    let pending = count(Status::Pending);
+    let running = count(Status::Running);
+    let completed = count(Status::Completed);
+    let failed = count(Status::Failed);
+    let stopped = count(Status::Stopped);
+    let interrupted = count(Status::Interrupted);
+    let timeout = count(Status::Timeout);
+    let total: usize = counts.values().sum();
 
     if json {
         let status = serde_json::json!({

@@ -30,8 +30,8 @@ pub fn execute(id: &str, tail: Option<usize>, follow: bool, pager: bool) -> Resu
 
     let colorize = should_colorize();
     let mut file = open_log(&log_path, tail)?;
-    if colorize && pager {
-        output_with_pager(|writer| print_log(&mut file, writer, true))?;
+    if pager {
+        output_with_pager(|writer| print_log(&mut file, writer, colorize))?;
     } else {
         print_log(&mut file, &mut std::io::stdout().lock(), colorize)?;
     }
@@ -80,21 +80,54 @@ where
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = content_fn(&mut stdin);
-    }
+    let result = if let Some(mut stdin) = child.stdin.take() {
+        content_fn(&mut stdin)
+    } else {
+        Ok(())
+    };
 
     let _ = child.wait();
+    if let Err(error) = result {
+        let broken_pipe = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+        });
+        if !broken_pipe {
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
-fn print_log(file: &mut std::fs::File, writer: &mut dyn Write, colorize: bool) -> Result<()> {
-    if colorize {
-        for line in BufReader::new(file).lines() {
-            writeln!(writer, "{}", colorize_line(&line?))?;
+fn print_log<R: Read>(file: R, writer: &mut dyn Write, colorize: bool) -> Result<()> {
+    if !colorize {
+        let mut file = file;
+        std::io::copy(&mut file, writer)?;
+        return Ok(());
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
         }
-    } else {
-        std::io::copy(file, writer)?;
+        match std::str::from_utf8(&line) {
+            Ok(text) => {
+                let (body, ending) = if let Some(body) = text.strip_suffix("\r\n") {
+                    (body, "\r\n")
+                } else if let Some(body) = text.strip_suffix('\n') {
+                    (body, "\n")
+                } else {
+                    (text, "")
+                };
+                writer.write_all(colorize_line(body).as_bytes())?;
+                writer.write_all(ending.as_bytes())?;
+            }
+            Err(_) => writer.write_all(&line)?,
+        }
     }
     Ok(())
 }
@@ -173,6 +206,26 @@ mod tests {
         set_override(true);
         f();
         set_override(false);
+    }
+
+    #[test]
+    fn print_log_preserves_binary_lines_and_endings() {
+        with_colors(|| {
+            let input = b"ERROR: bad\n\xff\xfe\r\nlast";
+            let mut output = Vec::new();
+            print_log(&input[..], &mut output, true).unwrap();
+            let mut expected = colorize_line("ERROR: bad").into_bytes();
+            expected.extend_from_slice(b"\n\xff\xfe\r\nlast");
+            assert_eq!(output, expected);
+        });
+    }
+
+    #[test]
+    fn print_log_without_color_is_byte_exact() {
+        let input = b"\xff\x00\npartial";
+        let mut output = Vec::new();
+        print_log(&input[..], &mut output, false).unwrap();
+        assert_eq!(output, input);
     }
 
     #[test]
