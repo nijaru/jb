@@ -4,6 +4,9 @@
 [![CI](https://github.com/nijaru/jb/actions/workflows/ci.yml/badge.svg)](https://github.com/nijaru/jb/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+> [!NOTE]
+> This project is no longer maintained. Consider [Pitchfork](https://github.com/jdx/pitchfork) instead.
+
 Run background jobs that survive terminal disconnect. Track status and retrieve output anytime.
 
 ## Install
