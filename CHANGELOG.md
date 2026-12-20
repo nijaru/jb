@@ -2,7 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.0.18] - 2026-12-19
+
+- Keep enforcing timeouts and stop requests when SQLite is busy after launch.
 
 - Replaced the shared daemon with one detached supervisor per execution.
   Finish active jobs and stop the old daemon before upgrading.

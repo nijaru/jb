@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > [!NOTE]
-> This checkout contains an unreleased rewrite for finite jobs. For long-running services, use [Pitchfork](https://github.com/jdx/pitchfork).
+> Starting with 0.0.18, jb runs finite jobs without a shared daemon. For long-running services, use [Pitchfork](https://github.com/jdx/pitchfork).
 > Finish existing jobs and stop the old daemon before upgrading. Don't run both versions against the same database; new commands hold the legacy lock while active.
 
 Run background jobs that survive terminal disconnect. Track status and retrieve output anytime.
