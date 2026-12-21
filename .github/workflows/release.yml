@@ -224,32 +224,12 @@ jobs:
         run: cargo publish --token ${{ steps.crates-io-auth.outputs.token }}
 
   # ============================================================================
-  # STAGE 5: Update Homebrew tap
-  # ============================================================================
-
-  update-homebrew:
-    name: Update Homebrew Tap
-    needs: [verify, create-release]
-    if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && !inputs.dry-run
-    runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ needs.verify.outputs.version }}
-    steps:
-      - name: Trigger tap update
-        run: |
-          printf '{"event_type":"release-published","client_payload":{"version":"%s"}}' \
-            "$VERSION" | \
-            gh api repos/nijaru/homebrew-tap/dispatches --method POST --input -
-        env:
-          GH_TOKEN: ${{ secrets.TAP_UPDATE_TOKEN }}
-
-  # ============================================================================
-  # STAGE 6: Finalize release
+  # STAGE 5: Finalize release
   # ============================================================================
 
   finalize:
     name: Finalize Release
-    needs: [verify, create-release, publish-crates, update-homebrew]
+    needs: [verify, create-release, publish-crates]
     if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && !inputs.dry-run
     runs-on: ubuntu-latest
     env:
